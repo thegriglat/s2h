@@ -5,13 +5,16 @@ A pair of Go programs that provide an interactive shell session over a [libp2p](
 ## How it works
 
 ```
-s2h-client ──libp2p/TLS──► s2h-server
-              (peer ID)        │
-                               └─► PTY shell (current user)
+s2h-client ──DHT lookup──► IPFS bootstrap nodes
+              (peer ID)              │
+                                     ▼
+           ◄──────────── server addresses
+                │
+                └──libp2p/TLS──► s2h-server ──► PTY shell (current user)
 ```
 
-1. **Server** starts, generates (or loads) a persistent Ed25519 identity and prints its multiaddr + password.
-2. **Client** connects using the full multiaddr (which embeds the peer ID) and the password.
+1. **Server** starts, generates (or loads) a persistent Ed25519 identity, and announces itself to the IPFS DHT. Prints its Peer ID and a password.
+2. **Client** connects only with the **Peer ID** — looks up the server's addresses via DHT, then connects directly.
 3. After auth, the server opens a PTY and attaches the shell of the current user to the stream.
 4. The client puts stdin into raw mode and forwards all terminal I/O, including resize events (SIGWINCH).
 
@@ -52,7 +55,7 @@ go install s2h/cmd/s2h-client@latest
 | `--key` | `server.key` | Path to the persistent identity key file |
 | `--password` | *(random)* | Server password; a random 32-char hex token is generated if not set |
 
-On startup the server prints the multiaddr and the password needed to connect:
+On startup the server prints the Peer ID and password:
 
 ```
 === s2h server ===
@@ -60,30 +63,31 @@ On startup the server prints the multiaddr and the password needed to connect:
 Peer ID  : 12D3KooWExample...
 Password : a1b2c3d4e5f6...
 
-Connect with:
-  s2h-client --addr /ip4/0.0.0.0/tcp/4222/p2p/12D3KooWExample... --password a1b2c3d4e5f6...
+s2h-client --peer-id 12D3KooWExample... --password a1b2c3d4e5f6...
 ```
 
-The identity key is saved to `server.key` so the Peer ID stays the same across restarts.
+The identity key is saved to `server.key` so the Peer ID stays the same across restarts. The server announces itself to the IPFS DHT — no need to know its IP address on the client side.
 
 ### Client
 
 ```bash
-./bin/s2h-client --addr <multiaddr> --password <password>
+./bin/s2h-client --peer-id <peerID> --password <password>
 ```
 
 | Flag | Description |
 |------|-------------|
-| `--addr` | Full server multiaddr including Peer ID, e.g. `/ip4/1.2.3.4/tcp/4222/p2p/12D3KooW...` |
+| `--peer-id` | Server Peer ID printed on startup, e.g. `12D3KooW...` |
 | `--password` | Server password printed on startup |
 
 Example:
 
 ```bash
 ./bin/s2h-client \
-  --addr /ip4/192.168.1.10/tcp/4222/p2p/12D3KooWExample... \
+  --peer-id 12D3KooWExample... \
   --password a1b2c3d4e5f6...
 ```
+
+The client resolves the server's address automatically via the IPFS DHT — no IP address required.
 
 Press `Ctrl-D` or type `exit` to end the session.
 

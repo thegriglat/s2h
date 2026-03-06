@@ -8,11 +8,15 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
+	"time"
 
+	dht "github.com/libp2p/go-libp2p-kad-dht"
 	libp2p "github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
-	"github.com/multiformats/go-multiaddr"
+	"github.com/libp2p/go-libp2p/core/routing"
 	"golang.org/x/term"
 
 	"s2h/internal/proto"
@@ -26,38 +30,84 @@ type authPayload struct {
 }
 
 func main() {
-	addrStr := flag.String("addr", "", "server multiaddr, e.g. /ip4/1.2.3.4/tcp/4222/p2p/<PeerID>")
+	peerIDStr := flag.String("peer-id", "", "server peer ID (e.g. 12D3KooW...)")
 	password := flag.String("password", "", "server password")
 	flag.Parse()
 
-	if *addrStr == "" || *password == "" {
-		fmt.Fprintln(os.Stderr, "Usage: s2h-client --addr <multiaddr> --password <pass>")
-		fmt.Fprintln(os.Stderr, "  The multiaddr includes the peer ID, e.g.:")
-		fmt.Fprintln(os.Stderr, "  /ip4/192.168.1.10/tcp/4222/p2p/12D3KooW...")
+	if *peerIDStr == "" || *password == "" {
+		fmt.Fprintln(os.Stderr, "Usage: s2h-client --peer-id <peerID> --password <pass>")
 		os.Exit(1)
 	}
 
-	maddr, err := multiaddr.NewMultiaddr(*addrStr)
+	serverID, err := peer.Decode(*peerIDStr)
 	if err != nil {
-		log.Fatal("invalid multiaddr:", err)
+		log.Fatal("invalid peer ID:", err)
 	}
 
-	addrInfo, err := peer.AddrInfoFromP2pAddr(maddr)
-	if err != nil {
-		log.Fatal("parse peer addr:", err)
-	}
+	ctx := context.Background()
 
-	h, err := libp2p.New()
+	var kdht *dht.IpfsDHT
+	h, err := libp2p.New(
+		libp2p.Routing(func(h host.Host) (routing.PeerRouting, error) {
+			var err error
+			kdht, err = dht.New(ctx, h)
+			return kdht, err
+		}),
+	)
 	if err != nil {
 		log.Fatal("create host:", err)
 	}
 	defer h.Close()
 
-	if err := h.Connect(context.Background(), *addrInfo); err != nil {
+	// Connect to bootstrap peers.
+	log.Println("Connecting to DHT bootstrap nodes...")
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	connected := 0
+	for _, addr := range dht.DefaultBootstrapPeers {
+		ai, err := peer.AddrInfoFromP2pAddr(addr)
+		if err != nil {
+			continue
+		}
+		wg.Add(1)
+		go func(ai peer.AddrInfo) {
+			defer wg.Done()
+			if err := h.Connect(ctx, ai); err == nil {
+				mu.Lock()
+				connected++
+				mu.Unlock()
+			}
+		}(*ai)
+	}
+	wg.Wait()
+
+	if connected == 0 {
+		log.Fatal("could not connect to any DHT bootstrap node")
+	}
+	log.Printf("Connected to %d bootstrap node(s)", connected)
+
+	if err := kdht.Bootstrap(ctx); err != nil {
+		log.Fatal("DHT bootstrap:", err)
+	}
+	// Give the DHT a moment to propagate routing tables.
+	time.Sleep(500 * time.Millisecond)
+
+	// Find server by peer ID via DHT.
+	log.Printf("Looking up %s...", serverID)
+	findCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	addrInfo, err := kdht.FindPeer(findCtx, serverID)
+	if err != nil {
+		log.Fatal("peer not found:", err)
+	}
+	log.Printf("Found peer at: %v", addrInfo.Addrs)
+
+	if err := h.Connect(ctx, addrInfo); err != nil {
 		log.Fatal("connect:", err)
 	}
 
-	s, err := h.NewStream(context.Background(), addrInfo.ID, proto.ProtocolID)
+	s, err := h.NewStream(ctx, serverID, proto.ProtocolID)
 	if err != nil {
 		log.Fatal("open stream:", err)
 	}
@@ -117,7 +167,6 @@ func main() {
 	// Server -> stdout
 	go func() {
 		defer close(done)
-		buf := make([]byte, 32*1024)
 		for {
 			typ, payload, err := proto.ReadFrame(s)
 			if err != nil {
@@ -130,7 +179,6 @@ func main() {
 					if err != nil {
 						return
 					}
-					_ = buf // keep buf alive
 				}
 			}
 		}

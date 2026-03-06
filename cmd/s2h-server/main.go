@@ -11,11 +11,16 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 
 	"github.com/creack/pty"
+	dht "github.com/libp2p/go-libp2p-kad-dht"
 	libp2p "github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/routing"
 
 	"s2h/internal/proto"
 )
@@ -39,8 +44,6 @@ func currentUserShell() string {
 func handleStream(s network.Stream) {
 	defer s.Close()
 	log.Printf("connection from %s", s.Conn().RemotePeer())
-
-	// All communication is framed from the very first byte.
 
 	typ, payload, err := proto.ReadFrame(s)
 	if err != nil {
@@ -85,7 +88,6 @@ func handleStream(s network.Stream) {
 
 	shell := currentUserShell()
 
-	// Build env: inherit everything, override TERM.
 	var env []string
 	for _, e := range os.Environ() {
 		if !strings.HasPrefix(e, "TERM=") {
@@ -110,7 +112,6 @@ func handleStream(s network.Stream) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// PTY -> stream (TypeData frames)
 	go func() {
 		defer cancel()
 		buf := make([]byte, 32*1024)
@@ -127,7 +128,6 @@ func handleStream(s network.Stream) {
 		}
 	}()
 
-	// Stream -> PTY (TypeData / TypeResize frames)
 	go func() {
 		defer cancel()
 		for {
@@ -179,6 +179,24 @@ func loadOrCreateKey(path string) crypto.PrivKey {
 	return key
 }
 
+func connectToBootstrapPeers(ctx context.Context, h host.Host) {
+	var wg sync.WaitGroup
+	for _, addr := range dht.DefaultBootstrapPeers {
+		ai, err := peer.AddrInfoFromP2pAddr(addr)
+		if err != nil {
+			continue
+		}
+		wg.Add(1)
+		go func(ai peer.AddrInfo) {
+			defer wg.Done()
+			if err := h.Connect(ctx, ai); err != nil {
+				log.Printf("bootstrap %s: %v", ai.ID, err)
+			}
+		}(*ai)
+	}
+	wg.Wait()
+}
+
 func main() {
 	port := flag.Int("port", 4222, "TCP port to listen on")
 	keyFile := flag.String("key", "server.key", "path to persistent identity key file")
@@ -192,13 +210,21 @@ func main() {
 	}
 
 	privKey := loadOrCreateKey(*keyFile)
+	ctx := context.Background()
 
+	var kdht *dht.IpfsDHT
 	h, err := libp2p.New(
 		libp2p.ListenAddrStrings(
 			fmt.Sprintf("/ip4/0.0.0.0/tcp/%d", *port),
 			fmt.Sprintf("/ip6/::/tcp/%d", *port),
 		),
 		libp2p.Identity(privKey),
+		libp2p.NATPortMap(),
+		libp2p.Routing(func(h host.Host) (routing.PeerRouting, error) {
+			var err error
+			kdht, err = dht.New(ctx, h, dht.Mode(dht.ModeServer))
+			return kdht, err
+		}),
 	)
 	if err != nil {
 		log.Fatal("create host:", err)
@@ -207,15 +233,19 @@ func main() {
 
 	h.SetStreamHandler(proto.ProtocolID, handleStream)
 
+	log.Println("Connecting to DHT bootstrap nodes...")
+	connectToBootstrapPeers(ctx, h)
+	if err := kdht.Bootstrap(ctx); err != nil {
+		log.Printf("DHT bootstrap: %v", err)
+	}
+	log.Println("DHT ready")
+
 	fmt.Println("=== s2h server ===")
 	fmt.Println()
 	fmt.Println("Peer ID  :", h.ID())
 	fmt.Println("Password :", serverPassword)
 	fmt.Println()
-	fmt.Println("Connect with:")
-	for _, addr := range h.Addrs() {
-		fmt.Printf("  s2h-client --addr %s/p2p/%s --password %s\n", addr, h.ID(), serverPassword)
-	}
+	fmt.Printf("s2h-client --peer-id %s --password %s\n", h.ID(), serverPassword)
 	fmt.Println()
 
 	select {}
